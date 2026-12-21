@@ -113,6 +113,7 @@ class Discovery:
         self.cfg, self.broker, self.robot, self.store, self.extras, self.voices = cfg, broker, robot, store, extras, voices
         self.forward = forward  # saved map (upload /9) and newest live frame (ENTITIES §6)
         self._map = (None, None)  # (saved-map Frame, SavedMap or None built from it)
+        self._clean = (None, None)  # (SavedMap it was built from, cleaned SavedMap or None): map_clean camera
         self._cleaning, self._quiet_since, self._seen = False, 0.0, None  # §6.4 map request timing
         self._packs = []  # voice catalogue as of the last configs(): the select's options
         self._resend = False  # republish the select state after an install (EXTRAS §5.2 step 6)
@@ -182,6 +183,26 @@ class Discovery:
         saved = self._map[1]
         return saved.map_id if saved is not None and self.cfg.select_saved_map_before_room_clean else None
 
+    def saved_clean(self):
+        """The cleaned SavedMap for the map_clean camera (reflection artefacts removed), built
+        again only when the saved map itself changes. A cleanup fault leaves the cleaned camera offline and
+        never disturbs the raw camera."""
+        saved = self.saved()
+        if saved is None:
+            return None
+        if self._clean[0] is saved:
+            return self._clean[1]
+        clean, frame = None, self._map[0]
+        if frame is not None:
+            try:
+                _, image = mapimg.decode_cells(frame.pixels, saved.layout)
+                built = mapimg.build_clean(saved, image, saved.updated_at)
+                clean = built[0] if built is not None else None
+            except Exception as e:  # robot data: a map the cleanup cannot handle must not stop discovery
+                log.warning("map cleanup not usable: %s", type(e).__name__)
+        self._clean = (saved, clean)
+        return clean
+
     def _map_tick(self, cleaning, now):
         """§6.4: one request on entering cleaning, another after MAP_SILENCE without a live frame while cleaning.
         Sent as the request_map command, so its 3 s limit and its one-waiting-request rule apply."""
@@ -212,7 +233,7 @@ class Discovery:
         return out
 
     def _built_in_suffixes(self):
-        return {*ent.SENSORS, *ent.BUTTONS, *ent.SELECTS, "vacuum", "auto_mount_mop", "problem", "map",
+        return {*ent.SENSORS, *ent.BUTTONS, *ent.SELECTS, "vacuum", "auto_mount_mop", "problem", "map", "map_clean",
                 "antiscalant", "reset_antiscalant", "voice_pack", "last_photo", "photo", *BUTTONS, *SENSORS}
 
     def _provider_name(self, p):
@@ -335,6 +356,8 @@ class Discovery:
             "payload_on": "on", "payload_off": "off", "json_attributes_topic": f"{base}/binary_sensor/problem/attributes"})
         add("camera", "map", {"name": "Current Map", "topic": f"{base}/camera/map/image",
                               "json_attributes_topic": f"{base}/camera/map/attributes"}, True)  # §6.6
+        add("camera", "map_clean", {"name": "Current Map (cleaned)", "topic": f"{base}/camera/map_clean/image",
+                                    "json_attributes_topic": f"{base}/camera/map_clean/attributes"}, True)  # mapclean
         if self.photos is not None:  # photo_export.py
             add("image", "last_photo", {"name": "Last photo", "image_topic": f"{base}/image/last_photo/image",
                                         "content_type": "image/jpeg", "icon": "mdi:image-search",
@@ -414,6 +437,12 @@ class Discovery:
             if len(saved.png) <= IMAGE_MAX:  # the session's sent-dedupe publishes it again only when the bytes change
                 out[f"{base}/camera/map/image"] = saved.png
                 out[f"{base}/avail/map"] = b"online"
+        out[f"{base}/avail/map_clean"] = b"offline"
+        clean = self.saved_clean()
+        if clean is not None and len(clean.png) <= IMAGE_MAX:
+            out[f"{base}/camera/map_clean/attributes"] = _json(mapimg.camera_attributes(clean, live, dock, task))
+            out[f"{base}/camera/map_clean/image"] = clean.png
+            out[f"{base}/avail/map_clean"] = b"online"
         return room, segments
 
     def _sensor_states(self, base, c, room, out):
