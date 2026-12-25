@@ -4,6 +4,10 @@ Every map here is made up by code (a walled two-room house plus a made-up reflec
 Layers follow mapimg.decode_cells: `room` folds wall cells into their room id (0 outside, 1..63 room,
 254 floor), `image` marks those wall cells 255.
 """
+import threading
+
+import pytest
+
 from mova_local import mapclean, mapimg
 
 GRID = 50  # mm per cell
@@ -75,6 +79,63 @@ def test_window_funnel_beyond_the_wall_is_removed():
             image[y * W + x] = B
     out, core, stats = mapclean.clean_cells(room, image, W, H, GRID)
     assert sum(1 for y in range(H) for x in range(104, W) if core[y * W + x]) == 0
+
+
+def closed_rooms(wall):
+    """Two 3 x 3 m rooms (60 x 60 cells) with `wall` cells of wall around and between them and no opening: a room
+    behind a closed door. Returns (room, image, width, height)."""
+    w, h = 3 * wall + 140, 2 * wall + 80
+    room, image = bytearray(w * h), bytearray(w * h)
+    for y in range(10, h - 10):
+        for x in range(10, w - 10):
+            i, dx = y * w + x, x - 10 - wall
+            inside = 10 + wall <= y < 70 + wall and (0 <= dx < 60 or 60 <= dx - wall < 120)
+            room[i] = A if dx < 60 + wall // 2 else B
+            image[i] = room[i] if inside else WALL
+    return room, image, w, h
+
+
+@pytest.mark.parametrize("wall", [1, 4, 5, 6, 10])  # cells of 50 mm; from 5 on nothing joins the two rooms
+def test_room_behind_a_closed_door_is_kept(wall):
+    room, image, w, h = closed_rooms(wall)
+    out, core, stats = mapclean.clean_cells(room, image, w, h, GRID)
+    for rid in (A, B):
+        inside = [i for i in range(w * h) if image[i] == rid]
+        assert sum(core[i] for i in inside) >= 0.97 * len(inside)
+    if wall >= 5:  # smoothing must not fill the wall between them
+        middle = h // 2 * w + 10 + wall + 60
+        assert not any(core[middle:middle + wall])
+
+
+def test_loose_floor_without_walls_is_removed():
+    room, image = house()
+    for y in range(70, 90):  # 1 x 2 m of phantom floor, not connected to the house
+        for x in range(30, 70):
+            room[y * W + x] = image[y * W + x] = A
+    for x in range(30, 70):  # a wall along one side does not make it a room
+        room[69 * W + x], image[69 * W + x] = A, WALL
+    out, core, stats = mapclean.clean_cells(room, image, W, H, GRID)
+    assert not any(core[65 * W:]) and {A, B} <= set(out)
+
+
+def test_a_separate_area_needs_walls_around_it():
+    floor, no_walls = bytearray(W * H), bytearray(W * H)
+    for y0, size in ((10, 30), (60, 20)):  # a big square, and a smaller one apart from it
+        for y in range(y0, y0 + size):
+            floor[y * W + 10:y * W + 10 + size] = b"\1" * size
+    ring = mapclean._dilate(floor, W, H, mapclean._disk(1))
+    walls = bytearray(a and not b for a, b in zip(ring, floor))
+    half = walls[:70 * W] + bytearray((H - 70) * W)  # the lower half of the small square has no wall
+    assert [sum(a) for a in mapclean._areas(floor, walls, W, H)] == [900, 400]
+    assert [sum(a) for a in mapclean._areas(floor, half, W, H)] == [900]
+    assert [sum(a) for a in mapclean._areas(floor, no_walls, W, H)] == [900]
+
+
+def test_stop_ends_the_cleanup():
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(mapclean.Stopped):
+        mapclean.clean_cells(*house(), W, H, GRID, stop)
 
 
 def test_build_clean_keeps_scale_and_recomputes_the_boxes():

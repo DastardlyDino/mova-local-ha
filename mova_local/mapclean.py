@@ -8,7 +8,7 @@ rooms; real rooms are backed by walls and each other. So split the floor into re
 unmapped space (walls block that reach), and PEEL the most-exposed regions, recomputing until only the
 walled-in house remains. Width/morphology cannot do this (a reflection neck is as wide as a real doorway).
 
-Public: clean_cells(room, image, width, height, grid_mm) -> (cleaned image-cells bytes, core, stats dict).
+Public: clean_cells(room, image, width, height, grid_mm, stop=None) -> (cleaned image-cells bytes, core, stats dict).
 `room` and `image` are the two mapimg.decode_cells layers: `room` folds wall/border cells into their room id
 (0 outside, 1..63 room incl. border, 254 floor), `image` marks those border/wall cells as 255 (the gray the
 PNG renders). Walls MUST come from `image`; the ROOM layer has no 255. The result is `image`-cells bytes
@@ -27,6 +27,15 @@ SPLIT_MM = 350
 EXPOSE_FRAC = 0.40
 SPECK_MM2 = 90000.0      # 0.09 m^2
 MINHOLE_MM2 = 90000.0
+
+
+class Stopped(Exception):
+    """Raised by clean_cells once its `stop` event is set: the add-on is stopping, nobody waits for the result."""
+
+
+def _check(stop):
+    if stop is not None and stop.is_set():
+        raise Stopped
 
 
 def _disk(r):
@@ -120,6 +129,21 @@ def _largest(mask, w, h):
         return mask
     keep = max(sizes, key=sizes.get)
     return bytearray(1 if labels[i] == keep else 0 for i in range(w * h))
+
+
+def _areas(core, wall, w, h):
+    """The areas to keep, one mask each: the largest, and every other one with walls around it (a room behind a
+    closed door). A loose piece of a reflection has little wall at its edge, so it still goes."""
+    labels, sizes = _components(core, w, h)
+    largest = max(sizes, key=sizes.get, default=None)
+    out = []
+    for lb in sizes:
+        area = bytearray(1 if v == lb else 0 for v in labels)
+        ring = _dilate(area, w, h, _disk(1))
+        edge = [wall[i] for i in range(w * h) if ring[i] and not area[i]]
+        if lb == largest or sum(edge) > (1 - EXPOSE_FRAC) * len(edge):
+            out.append(area)
+    return out
 
 
 def _fill_holes(mask, w, h):
@@ -289,7 +313,7 @@ def _watershed(floor, dt, markers, w, h):
     return labels
 
 
-def _peel(floor, labels, void0, w, h):
+def _peel(floor, labels, void0, w, h, stop=None):
     """Drop regions whose 2-cell outer ring is mostly void, iteratively (necks open up as peninsulas fall)."""
     sizes = {}
     for lb in labels:
@@ -309,6 +333,7 @@ def _peel(floor, labels, void0, w, h):
         void = bytearray(1 if (void0[i] or dropped[i]) else 0 for i in range(w * h))
         hit = []
         for lb in list(alive):
+            _check(stop)
             reg = bytearray(1 if labels[i] == lb else 0 for i in range(w * h))
             ring = _dilate(reg, w, h, ring_disk)
             tot = exp = 0
@@ -329,7 +354,7 @@ def _peel(floor, labels, void0, w, h):
     return bytearray(1 if (floor[i] and not dropped[i]) else 0 for i in range(w * h))
 
 
-def clean_masks(room, image, w, h, grid_mm):
+def clean_masks(room, image, w, h, grid_mm, stop=None):
     """Return (core bool bytearray, stats) - the tidied floor. Pure geometry; no rendering. `room` and
     `image` are the two decode_cells layers (see _masks)."""
     cell = float(grid_mm)
@@ -341,25 +366,33 @@ def clean_masks(room, image, w, h, grid_mm):
     # denoise
     f = _fill_holes(floor, w, h)
     f = _close(f, w, h, _disk(px(CLOSE_MM)))
+    _check(stop)
     # speck filter
     labels, sizes = _components(f, w, h)
     minc = area_cells(SPECK_MM2)
     f = bytearray(1 if (f[i] and sizes.get(labels[i], 0) >= minc) else 0 for i in range(w * h))
     wclosed = _close(wall, w, h, _disk(px(CLOSE_MM)))
+    _check(stop)
 
     # reflection removal by exposure
     void0 = _border_void(f, wclosed, w, h)
     dt = _edt(f, w, h)
+    _check(stop)
     marks = _markers(f, dt, w, h, px(SPLIT_MM))
+    _check(stop)
     lab = _watershed(f, dt, marks, w, h)
-    core = _peel(f, lab, void0, w, h)
-    core = _largest(core, w, h)
+    peeled = _peel(f, lab, void0, w, h, stop)
 
-    # smooth the outline
+    # smooth the outline, each area on its own so that closing never joins two of them through their wall
     sm = _disk(px(SMOOTH_MM))
-    core = _close(core, w, h, sm)
-    core = _open(core, w, h, sm)
-    core = _largest(core, w, h)
+    core = bytearray(w * h)
+    for area in _areas(peeled, wclosed, w, h):
+        _check(stop)
+        area = _close(area, w, h, sm)
+        _check(stop)
+        area = _largest(_open(area, w, h, sm), w, h)
+        core = bytearray(a | b for a, b in zip(core, area))
+    _check(stop)
 
     # fill small holes, keep big furniture/unmapped holes
     filled = _fill_holes(core, w, h)
@@ -375,11 +408,12 @@ def clean_masks(room, image, w, h, grid_mm):
     return core, stats
 
 
-def clean_cells(room, image, w, h, grid_mm):
+def clean_cells(room, image, w, h, grid_mm, stop=None):
     """Cleaned `image`-cells bytes for mapimg.render: tidied floor keeps its room id (else FLOOR), a crisp
     WALL outline rings the tidied floor and original interior walls against it are kept, elsewhere OUTSIDE.
-    `room` and `image` are the two decode_cells layers (see _masks)."""
-    core, stats = clean_masks(room, image, w, h, grid_mm)
+    `room` and `image` are the two decode_cells layers (see _masks). `stop`: a threading.Event that ends the work
+    early with Stopped, for a caller that runs this in a thread."""
+    core, stats = clean_masks(room, image, w, h, grid_mm, stop)
     wall = bytearray(1 if image[i] == WALL else 0 for i in range(w * h))
     grown = _dilate(core, w, h, _disk(1))  # once, not per cell
     outline = bytearray(1 if (grown[i] and not core[i]) else 0 for i in range(w * h))

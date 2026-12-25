@@ -296,13 +296,14 @@ def build(frame, layout=None, updated_at=None):
                     calibration(left, top, frame.grid_size, frame.height, s), updated_at)
 
 
-def build_clean(saved, image, updated_at=None):
+def build_clean(saved, image, updated_at=None, stop=None):
     """A tidied copy of `saved`: reflection artefacts (mirror smears, window funnels) removed and the
     outline smoothed by mapclean, re-rendered to a PNG at the same scale/calibration, with each room's box recomputed
     from the tidied floor. `image` is the second decode_cells layer for the same frame (walls as 255), which
-    mapclean needs. Returns (cleaned SavedMap, stats dict), or None if the cleanup leaves no floor."""
+    mapclean needs. Returns (cleaned SavedMap, stats dict), or None if the cleanup leaves no floor. Takes seconds on a
+    big map, so discovery runs it in a thread; `stop` as in mapclean.clean_cells."""
     from . import mapclean  # stdlib-only; imported lazily so a cleanup fault never blocks the raw camera
-    cells, core, stats = mapclean.clean_cells(saved.room, image, saved.width, saved.height, saved.grid)
+    cells, core, stats = mapclean.clean_cells(saved.room, image, saved.width, saved.height, saved.grid, stop)
     if not any(core):
         return None
     colour = {int(k): r["color_index"] for k, r in saved.rooms.items()}
